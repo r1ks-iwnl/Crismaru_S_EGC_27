@@ -1,11 +1,13 @@
+using OpenTK.Graphics.OpenGL4;
 using OpenTK.Mathematics;
 
 namespace Egc;
 
 /// <summary>
-/// NOU: clasa de bază a scenelor. O scenă își construiește obiectele, își leagă acțiunile proprii
-/// și își actualizează animațiile; Game se ocupă doar de fereastră, ceas, input și desenare.
-/// Scena laboratorului este LabScene; fiecare variantă a temei este o scenă nouă (folderul Teme).
+/// Clasa de bază a scenelor (laboratorul 6). NOU în laboratorul 7: scena are MATERIALE.
+/// La desenare, pentru fiecare obiect: se activează programul materialului (dacă e altul decât
+/// cel activ) și i se trimit uniformele cadrului (uView, uProjection, uTime...), apoi uniformele
+/// materialului și ale obiectului (uModel, uTint), apoi se desenează forma.
 /// </summary>
 public abstract class Scene : IDisposable
 {
@@ -14,26 +16,41 @@ public abstract class Scene : IDisposable
     /// <summary>Obiectele scenei, în ordinea desenării.</summary>
     public List<SceneObject> Objects { get; } = new();
 
-    /// <summary>Numele afișat în titlul ferestrei.</summary>
+    /// <summary>NOU: materialele scenei (parametrii lor se reglează cu săgețile).</summary>
+    public List<Material> Materials { get; } = new();
+
+    /// <summary>Toate programele shader ale aplicației (shaderele se cer de aici, cu Shaders.Get).</summary>
+    protected ShaderLibrary Shaders { get; private set; } = null!;
+
+    /// <summary>Materialul obiectelor fără material propriu: basic.vert + basic.frag (culoare × Tint).</summary>
+    protected Material Basic { get; private set; } = null!;
+
     public abstract string Name { get; }
 
-    /// <summary>De unde privește camera fixă și spre ce punct.</summary>
     public Vector3 CameraPosition { get; protected set; } = new(0.0f, 6.0f, 12.0f);
     public Vector3 CameraTarget { get; protected set; } = Vector3.Zero;
 
-    /// <summary>Un text scurt adăugat în titlul ferestrei (scor, stare etc.). Implicit gol.</summary>
+    /// <summary>Un text scurt adăugat în titlul ferestrei. Implicit gol.</summary>
     public virtual string Status => "";
 
     /// <summary>Acțiunile proprii scenei, afișate în meniul H.</summary>
     public virtual IEnumerable<string> ActionNames => Array.Empty<string>();
 
-    /// <summary>Apelată o singură dată, după crearea contextului OpenGL: forme, obiecte, taste.</summary>
-    public abstract void Load(Input input);
+    /// <summary>Parametrii reglabili ai tuturor materialelor scenei.</summary>
+    public IEnumerable<UniformParam> Params => Materials.SelectMany(m => m.Params);
 
-    /// <summary>
-    /// Apelată la fiecare cadru. <paramref name="dt"/> = timpul de JOC (Clock.DeltaTime):
-    /// 0 în pauză, scalat cu TimeScale. Implicit rotește obiectele care au Spin.
-    /// </summary>
+    /// <summary>Apelată de Game o singură dată, după crearea contextului OpenGL.</summary>
+    public void Init(Input input, ShaderLibrary shaders)
+    {
+        Shaders = shaders;
+        Basic = new Material("bază", shaders.Get("basic.vert", "basic.frag"));
+        Load(input);
+    }
+
+    /// <summary>Construiește scena: forme, materiale, obiecte, taste.</summary>
+    protected abstract void Load(Input input);
+
+    /// <summary>Apelată la fiecare cadru, cu timpul de JOC. Implicit rotește obiectele care au Spin.</summary>
     public virtual void Update(float dt, Input input)
     {
         foreach (SceneObject obj in Objects)
@@ -45,35 +62,78 @@ public abstract class Scene : IDisposable
     /// <summary>Rândurile afișate la tasta I.</summary>
     public virtual IEnumerable<string> Describe()
     {
-        yield return $"Obiecte        : {Objects.Count}";
+        yield return $"Obiecte        : {Objects.Count}   materiale: {Materials.Count}";
     }
 
-    /// <summary>Desenează obiectele vizibile care au formă. View și projection sunt deja trimise.</summary>
-    public void Draw(Shader shader)
+    /// <summary>
+    /// Desenează obiectele vizibile. <paramref name="frame"/> = uniformele comune ale cadrului
+    /// (uView, uProjection, uTime, uShowUV, uResolution), trimise fiecărui program folosit.
+    /// Obiectele transparente se desenează după cele opace.
+    /// </summary>
+    public void Draw(UniformSet frame)
     {
-        foreach (SceneObject obj in Objects)
+        Shader? active = null;
+        foreach (bool transparentPass in new[] { false, true })
         {
-            if (obj.Mesh == null || !obj.Visible) continue;
-            shader.SetMatrix4("uModel", obj.WorldMatrix);
-            shader.SetColor("uTint", obj.Tint);
-            obj.Mesh.Draw();
+            if (transparentPass)
+            {
+                // Transparența: culoarea nouă se amestecă cu cea din spate (alfa), iar obiectele
+                // transparente nu ascund ce se desenează după ele (nu scriu în bufferul de adâncime).
+                GL.Enable(EnableCap.Blend);
+                GL.BlendFunc(BlendingFactor.SrcAlpha, BlendingFactor.OneMinusSrcAlpha);
+                GL.DepthMask(false);
+            }
+
+            foreach (SceneObject obj in Objects)
+            {
+                if (obj.Mesh == null || !obj.Visible) continue;
+                Material material = obj.Material ?? Basic;
+                if (material.Transparent != transparentPass) continue;
+
+                if (material.Shader != active)
+                {
+                    active = material.Shader;
+                    active.Use();
+                    frame.Apply(active);   // fiecare program are uniformele LUI: le trimitem din nou
+                }
+                material.Uniforms.Apply(active);
+                active.SetMatrix4("uModel", obj.WorldMatrix);
+                active.SetColor("uTint", obj.Tint);
+                obj.Mesh.Draw();
+            }
         }
+        GL.DepthMask(true);
+        GL.Disable(EnableCap.Blend);
     }
 
     // --- Funcții ajutătoare pentru clasele derivate ------------------------------------------
 
-    /// <summary>Reține o formă (pentru eliberare la sfârșit). O formă poate fi folosită de mai multe obiecte.</summary>
     protected Mesh AddMesh(Mesh mesh)
     {
         _meshes.Add(mesh);
         return mesh;
     }
 
-    /// <summary>Creează un obiect (opțional, copilul altuia) și îl adaugă în scenă.</summary>
+    /// <summary>NOU: creează un material cu programul (vertexFile, fragmentFile) și îl adaugă în scenă.</summary>
+    protected Material AddMaterial(string name, string vertexFile, string fragmentFile)
+    {
+        var material = new Material(name, Shaders.Get(vertexFile, fragmentFile));
+        Materials.Add(material);
+        return material;
+    }
+
     protected SceneObject AddObject(string name, Mesh? mesh, SceneObject? parent = null)
     {
         var obj = new SceneObject(name, mesh, parent);
         Objects.Add(obj);
+        return obj;
+    }
+
+    /// <summary>Creează un obiect desenat cu materialul <paramref name="material"/>.</summary>
+    protected SceneObject AddObject(string name, Mesh mesh, Material material)
+    {
+        SceneObject obj = AddObject(name, mesh);
+        obj.Material = material;
         return obj;
     }
 

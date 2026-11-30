@@ -7,7 +7,7 @@
             "type": "process",
             "args": [
                 "build",
-                "${workspaceFolder}/EgcLab06.csproj",
+                "${workspaceFolder}/EgcLab07.csproj",
                 "/property:GenerateFullPaths=true",
                 "/consoleloggerparameters:NoSummary;ForceNoAlign"
             ],
@@ -19,7 +19,7 @@
             "type": "process",
             "args": [
                 "publish",
-                "${workspaceFolder}/EgcLab06.csproj",
+                "${workspaceFolder}/EgcLab07.csproj",
                 "/property:GenerateFullPaths=true",
                 "/consoleloggerparameters:NoSummary;ForceNoAlign"
             ],
@@ -33,7 +33,7 @@
                 "watch",
                 "run",
                 "--project",
-                "${workspaceFolder}/EgcLab06.csproj"
+                "${workspaceFolder}/EgcLab07.csproj"
             ],
             "problemMatcher": "$msCompile"
         }

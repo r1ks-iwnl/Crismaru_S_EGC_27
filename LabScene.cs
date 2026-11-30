@@ -4,219 +4,180 @@ using OpenTK.Windowing.GraphicsLibraryFramework;
 namespace Egc;
 
 /// <summary>
-/// Scena laboratorului. Are patru zone, câte una pentru fiecare problemă:
-///  - în spate, la stânga: patru cuburi care fac același drum, fiecare cu alt easing (P2);
-///  - în spate, la dreapta: o bilă care urmează un traseu dat prin cadre-cheie (P3);
-///  - în față: jucătorul, condus de la tastatură (P4);
-///  - sus, în fundal: un mini-sistem solar, construit ierarhic (P5*).
-/// Toate animațiile primesc timpul de JOC (dt), deci pauza și scara timpului (P1) le afectează pe toate.
+/// Scena laboratorului: cinci "exponate", fiecare desenat de alt fragment shader (fișierele din Shaders/):
+///   1. degradeul (gradient.frag)      – P2: uniforme vec3, float, int; culori noi cu Space (Tween);
+///   2. modelele repetitive (pattern.frag) – P3: dungi, tablă de șah, grilă (fract, floor, mod, step);
+///   3. discul cu unde (rings.frag)    – P4: distanța, smoothstep, animația cu uTime;
+///   4. sfera cu paletă (palette.frag) – P5: paleta cosinus; C = paleta următoare;
+///   5. cubul de marmură (noise.frag)  – P6*: zgomotul (facultativ).
+/// Toate folosesc același vertex shader (procedural.vert), care trimite mai departe coordonatele UV.
 /// </summary>
 public sealed class LabScene : Scene
 {
-    // Acțiunile proprii scenei.
-    private const string Restart = "repornește animațiile";
-    private const string ToggleEase = "easing pe traseul bilei";
+    private const string NewColors = "degrade: culori noi";
+    private const string NextPalette = "sferă: paleta următoare";
 
-    // P2: cuburile cu easing.
-    private const float LaneStartX = -6.0f, LaneEndX = 2.0f, LaneDuration = 2.0f;
-    private static readonly Color4[] LaneColors =
+    private Material _gradient = null!, _pattern = null!, _rings = null!, _palette = null!, _noise = null!;
+
+    // P2 (b): tranziția lină între două perechi de culori (Tween pe Vector3 = culoare RGB).
+    private Tween _colorA = null!, _colorB = null!;
+    private readonly Random _random = new(7);
+
+    // P5: paletele cosinus (a, b, c, d), după Inigo Quilez; trecerea de la una la alta durează 1 s.
+    private static readonly (string Name, Vector3 A, Vector3 B, Vector3 C, Vector3 D)[] Palettes =
     {
-        new(1.0f, 0.3f, 0.3f, 1.0f),    // Linear: roșu
-        new(1.0f, 0.85f, 0.25f, 1.0f),  // EaseIn: galben
-        new(0.35f, 0.9f, 0.4f, 1.0f),   // EaseOut: verde
-        new(0.35f, 0.55f, 1.0f, 1.0f),  // EaseInOut: albastru
+        ("curcubeu",  new(0.5f, 0.5f, 0.5f), new(0.5f, 0.5f, 0.5f), new(1.0f, 1.0f, 1.0f), new(0.00f, 0.33f, 0.67f)),
+        ("apus",      new(0.5f, 0.5f, 0.5f), new(0.5f, 0.5f, 0.5f), new(1.0f, 1.0f, 0.5f), new(0.80f, 0.90f, 0.30f)),
+        ("ocean",     new(0.5f, 0.5f, 0.5f), new(0.5f, 0.5f, 0.5f), new(1.0f, 0.7f, 0.4f), new(0.00f, 0.15f, 0.20f)),
+        ("foc",       new(0.5f, 0.3f, 0.1f), new(0.5f, 0.4f, 0.2f), new(1.0f, 1.0f, 1.0f), new(0.00f, 0.10f, 0.20f)),
     };
-    private readonly List<(SceneObject Cube, Tween Tween, string Name)> _lanes = new();
-
-    // P3: bila pe traseu.
-    private readonly KeyframeTrack _path = new(1.25f);   // o cheie la fiecare 1,25 s
-    private SceneObject _ball = null!;
-    private float _pathTime;
-
-    // P4: jucătorul.
-    private PlayerController _player = null!;
+    private int _paletteIndex;
+    private readonly Tween[] _paletteTweens = new Tween[4];
+    private static readonly string[] PaletteUniforms = { "uA", "uB", "uC", "uD" };
 
     public override string Name => "laborator";
 
-    public override IEnumerable<string> ActionNames => new[]
-    {
-        Actions.Left, Actions.Right, Actions.Forward, Actions.Back, Actions.Jump, Restart, ToggleEase,
-    };
+    public override IEnumerable<string> ActionNames => new[] { NewColors, NextPalette };
 
-    public override void Load(Input input)
-    {
-        CameraPosition = new Vector3(0.0f, 7.0f, 10.0f);
-        CameraTarget = new Vector3(0.5f, 0.8f, -3.0f);
+    public override string Status => $"paleta: {Palettes[_paletteIndex].Name}";
 
-        // Tastele scenei: o acțiune poate avea mai multe taste și chiar un buton al mouse-ului.
-        input.Bind(Actions.Left, Keys.A, Keys.Left);
-        input.Bind(Actions.Right, Keys.D, Keys.Right);
-        input.Bind(Actions.Forward, Keys.W, Keys.Up);
-        input.Bind(Actions.Back, Keys.S, Keys.Down);
-        input.Bind(Actions.Jump, Keys.Space);
-        input.Bind(Restart, Keys.R);
-        input.Bind(Restart, MouseButton.Left);
-        input.Bind(ToggleEase, Keys.E);
+    protected override void Load(Input input)
+    {
+        CameraPosition = new Vector3(0.0f, 2.2f, 8.0f);
+        CameraTarget = new Vector3(0.0f, 1.75f, 0.0f);
+
+        input.Bind(NewColors, Keys.Space);
+        input.Bind(NextPalette, Keys.C);
 
         Mesh grid = AddMesh(Shapes.Grid(10, 1.0f, new Color4(0.30f, 0.33f, 0.38f, 1.0f)));
+        Mesh quad = AddMesh(Shapes.Quad(2.0f, 2.0f));
+        Mesh sphere = AddMesh(Shapes.ShadedSphere(1.0f, 48, 24));
         Mesh cube = AddMesh(Shapes.ShadedCube());
-        Mesh sphere = AddMesh(Shapes.ShadedSphere(1.0f, 32, 16));
-        Mesh disk = AddMesh(Shapes.ShadedCylinder(0.5f, 0.02f, 24));
+        Mesh post = AddMesh(Shapes.ShadedCylinder(0.06f, 1.0f, 12));
 
         AddObject("podea", grid);
 
-        BuildEasingLanes(cube);
-        BuildPath(cube, sphere);
-        BuildPlayer(cube, disk);
-        BuildSolarSystem(sphere);
-    }
+        // --- Materialele: programul + valorile inițiale ale uniformelor --------------------------
+        // Param(...) = uniformă reglabilă cu săgețile: nume, minim, maxim, valoare inițială.
 
-    // --- P2: același drum, patru funcții de easing ---------------------------------------------
+        // 1. Degradeul (P2).
+        _gradient = AddMaterial("degrade", "procedural.vert", "gradient.frag")
+            .Param("uAngle", 0.0f, 360.0f, 0.0f)
+            .Param("uSteps", 0, 12, 0);
+        var a0 = new Vector3(0.95f, 0.35f, 0.25f);
+        var b0 = new Vector3(0.20f, 0.45f, 0.95f);
+        _gradient.Uniforms.Set("uColorA", a0);
+        _gradient.Uniforms.Set("uColorB", b0);
+        _colorA = new Tween(a0, a0, 0.8f, Easing.EaseInOut);
+        _colorB = new Tween(b0, b0, 0.8f, Easing.EaseInOut);
 
-    private void BuildEasingLanes(Mesh cube)
-    {
-        for (int k = 0; k < Easing.All.Length; k++)
+        // 2. Modelele repetitive (P3).
+        _pattern = AddMaterial("model", "procedural.vert", "pattern.frag")
+            .Param("uPattern", 0, 2, 0)
+            .Param("uScale", 1.0f, 20.0f, 6.0f)
+            .Param("uLineWidth", 0.01f, 0.5f, 0.08f);
+        _pattern.Uniforms.Set("uColorA", new Vector3(0.95f, 0.92f, 0.85f));
+        _pattern.Uniforms.Set("uColorB", new Vector3(0.15f, 0.17f, 0.22f));
+
+        // 3. Discul cu unde (P4).
+        _rings = AddMaterial("inele", "procedural.vert", "rings.frag")
+            .Param("uRadius", 0.05f, 0.7f, 0.42f)
+            .Param("uSoftness", 0.001f, 0.2f, 0.01f)
+            .Param("uFrequency", 1.0f, 30.0f, 8.0f)
+            .Param("uSpeed", 0.0f, 10.0f, 2.0f);
+        _rings.Uniforms.Set("uCenter", new Vector2(0.5f, 0.5f));
+        _rings.Uniforms.Set("uColorInside", new Vector3(1.0f, 0.75f, 0.2f));
+        _rings.Uniforms.Set("uColorOutside", new Vector3(0.12f, 0.14f, 0.2f));
+
+        // 4. Sfera cu paletă (P5).
+        _palette = AddMaterial("paletă", "procedural.vert", "palette.frag")
+            .Param("uRepeat", 0.2f, 4.0f, 1.0f)
+            .Param("uSpeed", 0.0f, 2.0f, 0.15f);
+        var p = Palettes[0];
+        Vector3[] initial = { p.A, p.B, p.C, p.D };
+        for (int i = 0; i < 4; i++)
         {
-            (string name, EasingFunction ease) = Easing.All[k];
-            float z = -7.0f + k * 1.3f;
-
-            // Plăcuțe gri la capetele drumului.
-            foreach (float x in new[] { LaneStartX, LaneEndX })
-            {
-                SceneObject tile = AddObject($"capăt {name}", cube);
-                tile.Transform.Position = new Vector3(x, 0.01f, z);
-                tile.Transform.Scale = new Vector3(0.8f, 0.02f, 0.8f);
-                tile.Tint = new Color4(0.55f, 0.55f, 0.6f, 1.0f);
-            }
-
-            SceneObject box = AddObject($"cub {name}", cube);
-            box.Transform.Scale = new Vector3(0.6f);
-            box.Tint = LaneColors[k];
-
-            var tween = new Tween(new Vector3(LaneStartX, 0.3f, z), new Vector3(LaneEndX, 0.3f, z),
-                                  LaneDuration, ease, pingPong: true);
-            box.Transform.Position = tween.From;
-            _lanes.Add((box, tween, name));
-        }
-    }
-
-    // --- P3: traseul bilei, dat prin cadre-cheie ----------------------------------------------
-
-    private void BuildPath(Mesh cube, Mesh sphere)
-    {
-        // Patru chei, la câte 1,25 s; după ultima, bila revine singură la prima (un tur = 5 s).
-        _path.Add(new Vector3(4.5f, 0.4f, -7.0f))
-             .Add(new Vector3(8.0f, 0.4f, -7.0f))
-             .Add(new Vector3(8.0f, 3.0f, -3.0f))
-             .Add(new Vector3(4.5f, 0.4f, -3.0f));
-
-        // Un marcaj mic în locul fiecărei chei.
-        for (int i = 0; i < _path.Count; i++)
-        {
-            SceneObject marker = AddObject($"cheia {i}", cube);
-            marker.Transform.Position = _path.Keys[i];
-            marker.Transform.Scale = new Vector3(0.15f);
-            marker.Tint = new Color4(1.0f, 0.9f, 0.3f, 1.0f);
+            _paletteTweens[i] = new Tween(initial[i], initial[i], 1.0f, Easing.EaseInOut);
+            _palette.Uniforms.Set(PaletteUniforms[i], initial[i]);
         }
 
-        _ball = AddObject("bilă", sphere);
-        _ball.Transform.Scale = new Vector3(0.4f);
-        _ball.Tint = new Color4(1.0f, 0.55f, 0.2f, 1.0f);
-        _ball.Transform.Position = _path.Sample(0.0f);
+        // 5. Cubul de marmură (P6*).
+        _noise = AddMaterial("zgomot", "procedural.vert", "noise.frag")
+            .Param("uScale", 1.0f, 16.0f, 4.0f)
+            .Param("uTurbulence", 0.0f, 10.0f, 4.0f);
+        _noise.Uniforms.Set("uColorA", new Vector3(0.93f, 0.91f, 0.86f));
+        _noise.Uniforms.Set("uColorB", new Vector3(0.25f, 0.28f, 0.35f));
+
+        // --- Obiectele: cinci exponate pe un rând, fiecare pe un stâlp -----------------------------
+        float[] xs = { -4.8f, -2.4f, 0.0f, 2.4f, 4.8f };
+        const float centerY = 2.0f;
+
+        AddObject("degrade", quad, _gradient).Transform.Position = new Vector3(xs[0], centerY, 0);
+        AddObject("model", quad, _pattern).Transform.Position = new Vector3(xs[1], centerY, 0);
+        AddObject("inele", quad, _rings).Transform.Position = new Vector3(xs[2], centerY, 0);
+
+        SceneObject ball = AddObject("sferă", sphere, _palette);
+        ball.Transform.Position = new Vector3(xs[3], centerY, 0);
+        ball.Spin = new Vector3(0, 15, 0);
+
+        SceneObject box = AddObject("cub", cube, _noise);
+        box.Transform.Position = new Vector3(xs[4], centerY, 0);
+        box.Transform.Scale = new Vector3(1.3f);
+        box.Transform.Rotation = new Vector3(20, 30, 0);
+        box.Spin = new Vector3(0, 20, 0);
+
+        foreach (float x in xs)
+        {
+            SceneObject stand = AddObject("stâlp", post);
+            stand.Transform.Position = new Vector3(x, 0.5f, -0.3f);
+            stand.Tint = new Color4(0.55f, 0.57f, 0.62f, 1.0f);
+        }
     }
-
-    // --- P4: jucătorul ---------------------------------------------------------------------------
-
-    private void BuildPlayer(Mesh cube, Mesh disk)
-    {
-        SceneObject shadow = AddObject("umbra jucătorului", disk);
-        shadow.Tint = new Color4(0.05f, 0.05f, 0.08f, 1.0f);
-
-        SceneObject body = AddObject("jucător", cube);
-        body.Transform.Position = new Vector3(0.0f, 0.5f, 2.0f);
-
-        _player = new PlayerController(body, shadow, new Vector2(-8.0f, 0.0f), new Vector2(8.0f, 5.0f));
-    }
-
-    // --- P5*: sistemul solar, ierarhic -------------------------------------------------------
-
-    private void BuildSolarSystem(Mesh sphere)
-    {
-        // Pivoții (obiecte fără formă) poartă rotațiile; formele sunt copiii lor.
-        SceneObject system = AddObject("sistem", null);
-        system.Transform.Position = new Vector3(-2.0f, 4.0f, -12.0f);
-
-        SceneObject sun = AddObject("soare", sphere, system);
-        sun.Tint = new Color4(1.0f, 0.85f, 0.3f, 1.0f);
-        sun.Spin = new Vector3(0.0f, 10.0f, 0.0f);
-
-        SceneObject planetOrbit = AddObject("orbita planetei", null, system);
-        planetOrbit.Spin = new Vector3(0.0f, 40.0f, 0.0f);          // planeta face un tur în 9 s
-
-        SceneObject planet = AddObject("planetă", sphere, planetOrbit);
-        planet.Transform.Position = new Vector3(3.2f, 0.0f, 0.0f);
-        planet.Transform.Scale = new Vector3(0.45f);
-        planet.Tint = new Color4(0.3f, 0.6f, 1.0f, 1.0f);
-        planet.Spin = new Vector3(0.0f, 120.0f, 0.0f);
-
-        // Luna se rotește în jurul planetei: pivotul ei stă în centrul planetei, dar NU este copilul
-        // planetei (altfel ar moșteni și rotația planetei în jurul axei proprii).
-        SceneObject moonOrbit = AddObject("orbita lunii", null, planetOrbit);
-        moonOrbit.Transform.Position = planet.Transform.Position;
-        moonOrbit.Spin = new Vector3(0.0f, 150.0f, 0.0f);
-
-        SceneObject moon = AddObject("lună", sphere, moonOrbit);
-        moon.Transform.Position = new Vector3(0.9f, 0.0f, 0.0f);
-        moon.Transform.Scale = new Vector3(0.15f);
-        moon.Tint = new Color4(0.8f, 0.8f, 0.85f, 1.0f);
-    }
-
-    // --- Actualizarea, la fiecare cadru --------------------------------------------------------
 
     public override void Update(float dt, Input input)
     {
-        base.Update(dt, input);   // Spin (sistemul solar)
+        base.Update(dt, input);
 
-        if (input.WasPressed(Restart))
+        // P2 (b): Space alege două culori noi; tween-urile pleacă din culorile curente spre ele.
+        if (input.WasPressed(NewColors))
         {
-            foreach (var lane in _lanes) lane.Tween.Restart();
-            _pathTime = 0.0f;
-            _player.Reset();
-            ConsolePanel.PrintMessage("animațiile au repornit");
+            _colorA.GoTo(RandomColor(), 0.8f);
+            _colorB.GoTo(RandomColor(), 0.8f);
         }
-        if (input.WasPressed(ToggleEase))
+        _colorA.Update(dt);
+        _colorB.Update(dt);
+        // TODO 7.3 (b): la fiecare cadru, copiați valorile tween-urilor (_colorA.Value, _colorB.Value)
+        //              în uniformele uColorA și uColorB ale materialului _gradient
+        //              (după modelul paletei de mai jos).
+        _gradient.Uniforms.Set("uColorA", _colorA.Value);
+        _gradient.Uniforms.Set("uColorB", _colorB.Value);
+
+        // P5: C trece la paleta următoare; cele patru uniforme vec3 se schimbă lin.
+        if (input.WasPressed(NextPalette))
         {
-            bool linear = _path.Ease == Easing.Linear;
-            _path.Ease = linear ? Easing.EaseInOut : Easing.Linear;
-            ConsolePanel.PrintMessage($"traseul bilei: {(linear ? "EaseInOut (oprire la fiecare cheie)" : "Linear")}");
+            _paletteIndex = (_paletteIndex + 1) % Palettes.Length;
+            var p = Palettes[_paletteIndex];
+            Vector3[] target = { p.A, p.B, p.C, p.D };
+            for (int i = 0; i < 4; i++) _paletteTweens[i].GoTo(target[i], 1.0f);
+            ConsolePanel.PrintMessage($"paleta: {p.Name}");
         }
-
-        // P2: fiecare tween avansează cu timpul de joc; valoarea lui devine poziția cubului.
-        foreach (var lane in _lanes)
+        for (int i = 0; i < 4; i++)
         {
-            lane.Tween.Update(dt);
-            lane.Cube.Transform.Position = lane.Tween.Value;
+            _paletteTweens[i].Update(dt);
+            _palette.Uniforms.Set(PaletteUniforms[i], _paletteTweens[i].Value);
         }
+    }
 
-        // P3: pista nu are timp propriu; scena ține ceasul pistei și îi cere valoarea.
-        _pathTime += dt;
-        _ball.Transform.Position = _path.Sample(_pathTime);
-
-        // P4: jucătorul citește acțiunile și se mișcă.
-        _player.Update(dt, input);
+    /// <summary>O culoare vie, aleatoare: nuanță oarecare, saturație și luminozitate mari.</summary>
+    private Vector3 RandomColor()
+    {
+        Color4 c = ColorUtil.FromHsv(_random.NextSingle(), 0.55f + 0.4f * _random.NextSingle(), 0.95f);
+        return new Vector3(c.R, c.G, c.B);
     }
 
     public override IEnumerable<string> Describe()
     {
         foreach (string line in base.Describe()) yield return line;
-        var first = _lanes[0];
-        yield return $"Easing (P2)    : progres liniar {first.Tween.Progress:F2}; " +
-                     string.Join("  ", _lanes.Select(l => $"{l.Name} x={l.Cube.Transform.Position.X:F2}"));
-        yield return $"Traseu (P3)    : t = {_pathTime % _path.Duration:F2} / {_path.Duration:F1} s   " +
-                     $"easing: {(_path.Ease == Easing.Linear ? "Linear" : "EaseInOut")}   bilă: {Fmt(_ball.Transform.Position)}";
-        yield return $"Jucător (P4)   : {Fmt(_player.Position)}   {_player.State}   " +
-                     $"încărcare {_player.Charge:P0}   v_y = {_player.VerticalSpeed:F2}";
+        yield return $"Paleta sferei  : {Palettes[_paletteIndex].Name}";
     }
-
-    private static string Fmt(Vector3 v) => $"({v.X:F2}, {v.Y:F2}, {v.Z:F2})";
 }
