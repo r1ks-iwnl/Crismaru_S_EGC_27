@@ -7,31 +7,37 @@ using OpenTK.Windowing.GraphicsLibraryFramework;
 namespace Egc;
 
 /// <summary>
-/// Fereastra aplicației și bucla principală (main game loop).
-/// Față de laboratorul 3: o scenă cu mai multe obiecte, fiecare cu matricea lui model,
-/// o cameră cu matricele view și projection, tastatura și mouse-ul.
+/// Fereastra aplicației și bucla principală (structura din laboratoarele 6-7). NOU în laboratorul 8:
+///   - camera orbitală (mouse: clic stânga ținut = rotire, rotița = apropiere, Home = poziția inițială);
+///   - uniformele cadrului conțin și lumina scenei (uLightPos, uLightColor, uAttenuation),
+///     poziția camerei (uViewPos) și alegerea Phong / Blinn-Phong (uBlinn);
+///   - tasta V afișează normalele, K oprește / pornește rotirea luminii.
 /// </summary>
 public class Game : GameWindow
 {
-    // Obiecte care NU depind de OpenGL pot fi create imediat.
-    private readonly Camera _camera = new();
+    private readonly Clock _clock = new();
+    private readonly Input _input = new();
+    private readonly OrbitCamera _camera = new();
+    private readonly ShaderLibrary _shaders = new();
+    private readonly ParamPanel _panel = new();
+    private readonly UniformSet _frame = new();   // uniformele comune ale cadrului
 
-    // Obiectele care folosesc OpenGL se creează în OnLoad (abia atunci există contextul OpenGL).
-    private Shader _shader = null!;
-    private readonly List<SceneObject> _scene = new();
-    private readonly List<Transform2D> _initialTransforms = new();   // pentru tasta R
+    private readonly List<Scene> _scenes = new();
+    private int _current;
+    private Scene ActiveScene => _scenes[_current];
 
-    // Starea aplicației (se modifică în OnUpdateFrame, se folosește în OnRenderFrame).
-    private int _selected;            // indexul obiectului selectat în _scene (tasta Tab)
-    private bool _wireframe;          // contur (true) sau plin (false)
+    // Fundalul: un dreptunghi care acoperă tot ecranul, desenat cu background.frag.
+    private Mesh _screenQuad = null!;
+    private Shader _background = null!;
 
-    // Contoare afișate în titlul ferestrei.
+    private bool _wireframe;
+    private bool _showNormals;
+    private bool _blinn;          // P6*: Blinn-Phong în loc de Phong
+    private bool _attenuation;    // P6*: lumina slăbește cu distanța
+
     private readonly string _baseTitle;
-    private double _secondTimer;
+    private double _titleTimer, _fpsTimer;
     private int _frames, _lastFrames;
-    private bool _titleDirty = true;
-
-    private int speedMult = 1;
 
     public Game(int width, int height, string title)
         : base(GameWindowSettings.Default,
@@ -39,227 +45,266 @@ public class Game : GameWindow
                {
                    ClientSize = new Vector2i(width, height),
                    Title = title,
-                   APIVersion = new Version(3, 3),          // cerem OpenGL 3.3 ...
-                   Profile = ContextProfile.Core,           // ... profil Core (fără modul imediat)
+                   APIVersion = new Version(3, 3),
+                   Profile = ContextProfile.Core,
                    Flags = ContextFlags.ForwardCompatible
                })
     {
         _baseTitle = title;
-        VSync = VSyncMode.On;   // swap-ul bufferelor așteaptă reîmprospătarea monitorului
+        VSync = VSyncMode.On;
     }
 
-    /// <summary>Apelată O SINGURĂ DATĂ, după crearea ferestrei și a contextului OpenGL.</summary>
     protected override void OnLoad()
     {
         base.OnLoad();
-
+        ConsolePanel.Init();
         Console.WriteLine($"OpenGL  : {GL.GetString(StringName.Version)}");
         Console.WriteLine($"Renderer: {GL.GetString(StringName.Renderer)}");
+        Console.WriteLine($"GLSL    : {GL.GetString(StringName.ShadingLanguageVersion)}");
+        Console.WriteLine($"Shadere : {_shaders.Folder}");
 
         GL.Viewport(0, 0, ClientSize.X, ClientSize.Y);
         _camera.Resize(ClientSize.X, ClientSize.Y);
+        GL.Enable(EnableCap.DepthTest);
 
-        _shader = Shader.FromFiles("Shaders/shader.vert", "Shaders/shader.frag");
+        _screenQuad = Shapes.Quad(2.0f, 2.0f);
+        _background = _shaders.Get("background.vert", "background.frag");
 
-        // Scena: aceleași forme din laboratorul 3, acum plasate în lume prin Transform2D.
-        // Depth (z) contează doar în perspectivă (tasta O, secțiunea 7.2).
-        AddObject("pătrat", Shapes.Quad(),
-                  new Transform2D { Position = new Vector2(-1.8f, -1.0f), Depth = -3.0f });
-        AddObject("triunghi", Shapes.Triangle(),
-                  new Transform2D { Position = new Vector2(-1.2f, 1.0f)});
-        AddObject("hexagon", Shapes.RegularPolygon(6, 0.5f),
-                  new Transform2D { Position = new Vector2(2.0f, 1.0f) });
-        AddObject("cerc", Shapes.RegularPolygon(64, 0.5f),
-                  new Transform2D { Position = new Vector2(0.8f, -0.6f), Depth = 2.0f });
+        BindCommonActions();
+
+        _scenes.Add(new LabScene());
+        _scenes.Add(new NightScene());
+
+        foreach (Scene scene in _scenes)
+        {
+            scene.Init(_input, _shaders, _camera);
+        }
+        ActivateScene(0);
+        PrintHelp();
     }
 
-    /// <summary>Adaugă un obiect în scenă și reține transformarea lui inițială (pentru tasta R).</summary>
-    private void AddObject(string name, Mesh mesh, Transform2D transform)
+    private void BindCommonActions()
     {
-        _scene.Add(new SceneObject(name, mesh, transform));
-        _initialTransforms.Add(transform.Clone());
+        _input.Bind(Actions.Quit, Keys.Escape);
+        _input.Bind(Actions.Help, Keys.H);
+        _input.Bind(Actions.Info, Keys.I);
+        _input.Bind(Actions.Pause, Keys.P);
+        _input.Bind(Actions.Slower, Keys.LeftBracket, Keys.Minus, Keys.KeyPadSubtract);
+        _input.Bind(Actions.Faster, Keys.RightBracket, Keys.Equal, Keys.KeyPadAdd);
+        _input.Bind(Actions.NormalSpeed, Keys.N);
+        _input.Bind(Actions.Wireframe, Keys.F);
+        _input.Bind(Actions.VSync, Keys.L);
+        _input.Bind(Actions.NextScene, Keys.Tab);
+
+        // Laboratorul 7: shaderele și uniformele.
+        _input.Bind(Actions.ReloadShaders, Keys.R);
+        _input.Bind(Actions.ParamNext, Keys.Down);
+        _input.Bind(Actions.ParamPrevious, Keys.Up);
+        _input.Bind(Actions.ParamIncrease, Keys.Right);
+        _input.Bind(Actions.ParamDecrease, Keys.Left);
+        _input.Bind(Actions.ParamReset, Keys.Backspace);
+        _input.Bind(Actions.Fine, Keys.LeftShift, Keys.RightShift);
+
+        // NOU (laboratorul 8): camera, lumina, normalele.
+        _input.Bind(Actions.CameraRotate, MouseButton.Left);
+        _input.Bind(Actions.CameraReset, Keys.Home);
+        _input.Bind(Actions.ShowNormals, Keys.V);
+        _input.Bind(Actions.LightOrbit, Keys.K);
+        _input.Bind(Actions.Blinn, Keys.B);
+        _input.Bind(Actions.Attenuation, Keys.G);
     }
 
-    /// <summary>Apelată când se schimbă dimensiunea ferestrei.</summary>
+    private static readonly string[] CommonActions =
+    {
+        Actions.CameraRotate, Actions.CameraReset, Actions.ShowNormals, Actions.LightOrbit, Actions.Blinn, Actions.Attenuation,
+        Actions.ReloadShaders,
+        Actions.ParamPrevious, Actions.ParamNext, Actions.ParamDecrease, Actions.ParamIncrease, Actions.Fine, Actions.ParamReset,
+        Actions.Pause, Actions.Slower, Actions.Faster, Actions.NormalSpeed,
+        Actions.NextScene, Actions.Wireframe, Actions.VSync, Actions.Info, Actions.Help, Actions.Quit,
+    };
+
+    private void ActivateScene(int index)
+    {
+        _current = index;
+        _camera.LookFrom(ActiveScene.CameraPosition, ActiveScene.CameraTarget);
+        _panel.SetParams(ActiveScene.Params);
+        ActiveScene.ShowNormals = _showNormals;
+        ConsolePanel.PrintMessage($"scena: {ActiveScene.Name}");
+        _titleTimer = 1.0;
+    }
+
     protected override void OnResize(ResizeEventArgs e)
     {
         base.OnResize(e);
-
-        GL.Viewport(0, 0, e.Width, e.Height);   // zona ferestrei în care se desenează
-        _camera.Resize(e.Width, e.Height);      // proiecția se adaptează la noul raport de aspect
+        GL.Viewport(0, 0, e.Width, e.Height);
+        _camera.Resize(e.Width, e.Height);
     }
 
-    /// <summary>Apelată la fiecare iterație a buclei: LOGICA aplicației (intrări, mișcare, timp).</summary>
     protected override void OnUpdateFrame(FrameEventArgs args)
     {
         base.OnUpdateFrame(args);
 
-        if (KeyboardState.IsKeyDown(Keys.Escape))
+        _clock.Tick(args.Time);
+        _input.Update(KeyboardState, MouseState);
+
+        if (_input.WasPressed(Actions.Quit))
         {
             Close();
+            return;
         }
+        HandleCommonActions();
 
-        // --- Obiectul selectat: tastatura (secțiunea 8) ------------------------------
+        // Shaderele salvate între timp se reîncarcă singure (timp real: și în pauză).
+        _shaders.Update(_clock.RealDeltaTime);
+        _panel.Update(_input, _clock.RealDeltaTime);
+        _camera.Update(_input.MouseDelta, _input.IsDown(Actions.CameraRotate), _input.Wheel);
 
-        float dt = (float)args.Time;
-        SceneObject sel = _scene[_selected];
+        ActiveScene.Update(_clock.DeltaTime, _input);
+        UpdateTitle(_clock.RealDeltaTime);
+    }
 
-        if(KeyboardState.IsKeyDown(Keys.LeftShift)){
-            speedMult = 3;
-        } else speedMult = 1;
-            
-        float moveSpeed = 2.0f * speedMult;   // unități de lume pe secundă
-        if (KeyboardState.IsKeyDown(Keys.Left))  sel.Transform.Position.X -= moveSpeed * dt;
-        if (KeyboardState.IsKeyDown(Keys.Right)) sel.Transform.Position.X += moveSpeed * dt;
-        if (KeyboardState.IsKeyDown(Keys.Down))  sel.Transform.Position.Y -= moveSpeed * dt;
-        if (KeyboardState.IsKeyDown(Keys.Up))    sel.Transform.Position.Y += moveSpeed * dt;
+    private void HandleCommonActions()
+    {
+        if (_input.WasPressed(Actions.Help)) PrintHelp();
+        if (_input.WasPressed(Actions.Info)) PrintInfo();
 
-        // TODO (T2): Q / E rotesc obiectul, Z / X îl scalează
-        // Comentariu cerut: de ce scalarea se face prin înmulțire și nu prin adunare.
-        // Pentru că raportul dintre scale original și noul scale va fi constant.
-        if(KeyboardState.IsKeyDown(Keys.Q)) sel.Transform.Rotation -= 90 * dt * speedMult;
-        if(KeyboardState.IsKeyDown(Keys.E)) sel.Transform.Rotation += 90 * dt * speedMult;
-
-        if(KeyboardState.IsKeyDown(Keys.Z)){
-            sel.Transform.Scale.X *=  MathF.Pow(1f/(1.5f * speedMult), dt);
-            sel.Transform.Scale.Y *=  MathF.Pow(1f/(1.5f * speedMult), dt);
-        }
-        if(KeyboardState.IsKeyDown(Keys.X)){
-            sel.Transform.Scale.X *=  MathF.Pow(1.5f * speedMult, dt);
-            sel.Transform.Scale.Y *=  MathF.Pow(1.5f * speedMult, dt);
-        }
-
-        sel.Transform.Scale.X = Math.Clamp(sel.Transform.Scale.X, 0.1f, 10f);
-        sel.Transform.Scale.Y = Math.Clamp(sel.Transform.Scale.Y, 0.1f, 10f);
-
-        if (KeyboardState.IsKeyPressed(Keys.Tab)) _selected = (_selected + 1) % _scene.Count;
-        if (KeyboardState.IsKeyPressed(Keys.O))   _camera.IsPerspective = !_camera.IsPerspective;
-        if (KeyboardState.IsKeyPressed(Keys.F))   _wireframe = !_wireframe;
-        if (KeyboardState.IsKeyPressed(Keys.R))   ResetScene();
-
-        if (KeyboardState.IsKeyPressed(Keys.Tab) || KeyboardState.IsKeyPressed(Keys.O) ||
-            KeyboardState.IsKeyPressed(Keys.R))
+        if (_input.WasPressed(Actions.Pause))
         {
-            _titleDirty = true;
+            _clock.Paused = !_clock.Paused;
+            ConsolePanel.PrintMessage(_clock.Paused ? "pauză" : "continuare");
         }
+        if (_input.WasPressed(Actions.Slower)) _clock.ChangeScale(0.5f);
+        if (_input.WasPressed(Actions.Faster)) _clock.ChangeScale(2.0f);
+        if (_input.WasPressed(Actions.NormalSpeed)) _clock.ResetScale();
 
-        // --- Obiectul selectat: mouse-ul (secțiunea 9) -------------------------------
+        if (_input.WasPressed(Actions.ReloadShaders)) _shaders.ReloadAll();
 
-        // TODO (T3): la clic stânga, obiectul selectat se mută în punctul din lume aflat sub cursor
-        //            (folosiți ScreenToWorld; Depth nu se schimbă)
-        if (IsMouseButtonDown(MouseButton.Left)){
-            Vector2 world = ScreenToWorld(new Vector2(MousePosition.X, MousePosition.Y));
-            sel.Transform.Position.X = world.X;
-            sel.Transform.Position.Y = world.Y;
-        }
-        // TODO (T4, facultativ): clic dreapta = pivot; tasta P ținută = rotație în jurul pivotului
-
-        // --- Camera: tastatura și rotița (secțiunea 6.2) -----------------------------
-
-        float camSpeed = 3.0f / _camera.Zoom;                    // unități de lume pe secundă
-        if (KeyboardState.IsKeyDown(Keys.A)) _camera.Position.X -= camSpeed * dt;
-        if (KeyboardState.IsKeyDown(Keys.D)) _camera.Position.X += camSpeed * dt;
-        if (KeyboardState.IsKeyDown(Keys.S)) _camera.Position.Y -= camSpeed * dt;
-        if (KeyboardState.IsKeyDown(Keys.W)) _camera.Position.Y += camSpeed * dt;
-
-        _camera.Zoom *= MathF.Pow(1.1f, MouseState.ScrollDelta.Y);   // un pas al rotiței = ±10 %
-        _camera.Zoom = Math.Clamp(_camera.Zoom, 0.1f, 10.0f);
-
-        // --- Titlul ferestrei: obiectul selectat, proiecția, cadre pe secundă --------
-
-        _secondTimer += args.Time;
-        if (_secondTimer >= 1.0)
+        if (_input.WasPressed(Actions.CameraReset)) _camera.Reset();
+        if (_input.WasPressed(Actions.ShowNormals))
         {
-            _lastFrames = _frames;
-            _frames = 0;
-            _secondTimer -= 1.0;
-            _titleDirty = true;
+            _showNormals = !_showNormals;
+            ActiveScene.ShowNormals = _showNormals;
+        }
+        if (_input.WasPressed(Actions.LightOrbit))
+        {
+            ActiveScene.Light.Orbiting = !ActiveScene.Light.Orbiting;
+            ConsolePanel.PrintMessage($"rotirea luminii: {(ActiveScene.Light.Orbiting ? "pornită" : "oprită")}");
+        }
+        if (_input.WasPressed(Actions.Blinn))
+        {
+            _blinn = !_blinn;
+            ConsolePanel.PrintMessage($"uBlinn = {_blinn}: {(_blinn ? "Blinn-Phong" : "Phong")}");
+        }
+        if (_input.WasPressed(Actions.Attenuation))
+        {
+            _attenuation = !_attenuation;
+            ConsolePanel.PrintMessage($"atenuarea cu distanța: {(_attenuation ? "pornită" : "oprită")}");
         }
 
-        if (_titleDirty)
+        if (_input.WasPressed(Actions.Wireframe)) _wireframe = !_wireframe;
+        if (_input.WasPressed(Actions.VSync))
         {
-            string projection = _camera.IsPerspective ? "perspectivă" : "ortografică";
-            Title = $"{_baseTitle} | selectat: {_scene[_selected].Name} | proiecție {projection} | FPS: {_lastFrames}";
-            _titleDirty = false;
+            VSync = VSync == VSyncMode.On ? VSyncMode.Off : VSyncMode.On;
+            ConsolePanel.PrintMessage($"VSync: {(VSync == VSyncMode.On ? "pornit" : "oprit")}");
+        }
+        if (_input.WasPressed(Actions.NextScene))
+        {
+            ActivateScene((_current + 1) % _scenes.Count);
         }
     }
 
-    /// <summary>Apelată la fiecare iterație a buclei: DESENAREA unui cadru.</summary>
     protected override void OnRenderFrame(FrameEventArgs args)
     {
         base.OnRenderFrame(args);
         _frames++;
 
-        // 1. Ștergem imaginea veche din back buffer.
-        GL.ClearColor(0.12f, 0.14f, 0.18f, 1.0f);
-        GL.Clear(ClearBufferMask.ColorBufferBit);
+        // Uniformele cadrului: aceleași pentru toate obiectele (și pentru toate programele).
+        _frame.Set("uView", _camera.ViewMatrix);
+        _frame.Set("uProjection", _camera.ProjectionMatrix);
+        _frame.Set("uTime", (float)_clock.TotalTime);           // timpul de JOC: se oprește în pauză
+        _frame.Set("uResolution", new Vector2(ClientSize.X, ClientSize.Y));
+        _frame.Set("uViewPos", _camera.Position);               // NOU: poziția privitorului (lumina speculară)
+        _frame.Set("uBlinn", _blinn);
+        ActiveScene.SetFrameUniforms(_frame);                   // NOU: lumina (sau luminile) scenei
+        if (!_attenuation) _frame.Set("uAttenuation", new Vector3(1.0f, 0.0f, 0.0f));
 
-        // 2. Starea de rasterizare și programul shader.
-        SetWireframe(_wireframe);
-        _shader.Use();
+        GL.Clear(ClearBufferMask.ColorBufferBit | ClearBufferMask.DepthBufferBit);
 
-        // 3. View și projection sunt aceleași pentru toate obiectele: le trimitem o singură dată.
-        _shader.SetMatrix4("uView", _camera.ViewMatrix);
-        _shader.SetMatrix4("uProjection", _camera.ProjectionMatrix);
+        // 1. Fundalul: tot ecranul, fără test de adâncime (orice obiect se va desena peste el).
+        GL.PolygonMode(TriangleFace.FrontAndBack, PolygonMode.Fill);
+        GL.Disable(EnableCap.DepthTest);
+        _background.Use();
+        _frame.Apply(_background);
+        _screenQuad.Draw();
+        GL.Enable(EnableCap.DepthTest);
 
-        // 4. Fiecare obiect: matricea lui model, nuanța, apoi desenarea.
-        foreach (SceneObject obj in _scene)
-        {
-            _shader.SetMatrix4("uModel", obj.Transform.ModelMatrix);
-            _shader.SetColor("uTint", obj.Tint);
-            obj.Mesh.Draw();
-        }
+        // 2. Scena.
+        GL.PolygonMode(TriangleFace.FrontAndBack, _wireframe ? PolygonMode.Line : PolygonMode.Fill);
+        ActiveScene.Draw(_frame);
 
-        // TODO (T5, facultativ): satelitul obiectului selectat
-
-        // 5. Afișăm cadrul terminat: back buffer <-> front buffer.
         SwapBuffers();
+
+        // Uniformele trimise din C# care lipsesc din shadere apar în consolă (o singură dată).
+        _shaders.ReportMissingUniforms();
     }
 
-    /// <summary>Apelată O SINGURĂ DATĂ, la închiderea ferestrei: eliberăm resursele GPU.</summary>
     protected override void OnUnload()
     {
-        foreach (SceneObject obj in _scene)
+        foreach (Scene scene in _scenes)
         {
-            obj.Dispose();
+            scene.Dispose();
         }
-        _shader.Dispose();
-
+        _screenQuad.Dispose();
+        _shaders.Dispose();
         base.OnUnload();
     }
 
-    /// <summary>Transformă poziția mouse-ului (pixeli, origine stânga-sus) în coordonate de lume.</summary>
-    private Vector2 ScreenToWorld(Vector2 mousePixels)
+    // --- Titlul ferestrei și consola -------------------------------------------------------
+
+    private void UpdateTitle(double realSeconds)
     {
-        // TODO (T3): pasul 1 (pixel → NDC), apoi pasul 2 (NDC → lume, cu inversa lui view * projection)
-        // Comentariu cerut: de ce apare semnul minus (sau 1 −) în formula pentru y.
-        // apare din cauza orientării opuse a axei Y între sistemul ferestrei (ecran / mouse) și NDC:
-        float x_ndc = (2.0f * mousePixels.X / ClientSize.X) - 1.0f;
-        float y_ndc = 1.0f - (2.0f * mousePixels.Y / ClientSize.Y);
-
-        Matrix4 invViewProj = Matrix4.Invert(_camera.ViewMatrix * _camera.ProjectionMatrix);
-        Vector4 world = new Vector4(x_ndc, y_ndc, 0.0f, 1.0f) * invViewProj;
-
-        return world.Xy / world.W;
-    }
-
-    /// <summary>Tasta R: obiectele revin la transformările inițiale, camera la starea inițială.</summary>
-    private void ResetScene()
-    {
-        for (int i = 0; i < _scene.Count; i++)
+        _fpsTimer += realSeconds;
+        if (_fpsTimer >= 1.0)
         {
-            _scene[i].Transform = _initialTransforms[i].Clone();
+            _lastFrames = _frames;
+            _frames = 0;
+            _fpsTimer -= Math.Floor(_fpsTimer);
         }
-        _camera.Reset();
+
+        _titleTimer += realSeconds;
+        if (_titleTimer < 0.2) return;
+        _titleTimer = 0.0;
+
+        string pause = _clock.Paused ? " | PAUZĂ" : "";
+        string param = _panel.Status.Length > 0 ? $" | {_panel.Status}" : "";
+        string status = ActiveScene.Status.Length > 0 ? $" | {ActiveScene.Status}" : "";
+        Title = $"{_baseTitle} | {ActiveScene.Name} | t = {_clock.TotalTime:F1} s × {_clock.TimeScale:0.###}{pause}{param}{status} | FPS: {_lastFrames}";
     }
 
-    /// <summary>
-    /// Contur / plin. Dacă Visual Studio semnalează o eroare la primul parametru,
-    /// folosiți aici tipul acceptat de versiunea voastră (vezi laboratorul 2, Problema 3):
-    /// TriangleFace.FrontAndBack sau MaterialFace.FrontAndBack.
-    /// </summary>
-    private static void SetWireframe(bool wireframe)
+    private void PrintHelp()
     {
-        GL.PolygonMode(TriangleFace.FrontAndBack, wireframe ? PolygonMode.Line : PolygonMode.Fill);
+        ConsolePanel.PrintHelp(_baseTitle, _input.Describe(CommonActions), _input.Describe(ActiveScene.ActionNames));
+    }
+
+    private void PrintInfo()
+    {
+        var lines = new List<string>
+        {
+            $"Scena          : {ActiveScene.Name}",
+            $"Timp de joc    : {_clock.TotalTime:F2} s   scara: × {_clock.TimeScale:0.###}   pauză: {(_clock.Paused ? "da" : "nu")}",
+            $"Cadre/secundă  : {_lastFrames}   VSync: {(VSync == VSyncMode.On ? "pornit" : "oprit")}",
+            $"Shadere        : {_shaders.All.Count()} programe, din {_shaders.Folder}",
+            $"Camera         : poziția ({_camera.Position.X:0.0}, {_camera.Position.Y:0.0}, {_camera.Position.Z:0.0}), distanța {_camera.Distance:0.0}",
+            $"Iluminare      : {(_blinn ? "Blinn-Phong" : "Phong")}, atenuare {(_attenuation ? "pornită" : "oprită")}",
+        };
+        lines.AddRange(ActiveScene.Describe());
+        foreach (Material m in ActiveScene.Materials)
+        {
+            string values = string.Join(", ", m.Uniforms.Values.Select(kv => $"{kv.Key} = {UniformSet.Format(kv.Value)}"));
+            lines.Add($"[{m.Name}] {m.Shader.Name}{(m.Shader.IsFallback ? " (REZERVĂ: eroare!)" : "")}: {values}");
+        }
+        lines.Add("Parametri reglabili (↑ ↓ alegere, ← → valoare):");
+        lines.AddRange(_panel.Describe());
+        ConsolePanel.PrintInfo(lines);
     }
 }
